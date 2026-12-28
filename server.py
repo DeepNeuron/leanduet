@@ -110,6 +110,25 @@ def ai_request(source, prose, mode):
         return {'lines':lines,'verified':False}
     return {'source':value+'\n'} if mode=='propose' else {'narrative':value}
 
+def benchmark_observed_references(context):
+    """Index observed global references by evidence occurrence, not necessity."""
+    term, source = {}, {}
+    for item in context.get('evidence', []):
+        eid = item.get('id', '')
+        if eid.startswith('term:'):
+            name = item.get('reference')
+            if isinstance(name, str) and name and not name.endswith(' …[truncated]'):
+                term.setdefault(name, set()).add(eid)
+        elif eid.startswith('source:'):
+            for name in item.get('referencedDeclarations', []):
+                if isinstance(name, str) and name and not name.endswith(' …[truncated]'):
+                    source.setdefault(name, set()).add(eid)
+    return {'term': {k: sorted(v) for k, v in sorted(term.items())},
+            'source': {k: sorted(v) for k, v in sorted(source.items())},
+            'partial': bool(context.get('coverage', {}).get('partial', True)),
+            'meaning': 'observed references only; not logical necessity or argument identity'}
+
+
 def project_benchmark_evidence(project, cases):
     """Collect two independent evidence bundles without a narrative provider."""
     if not isinstance(cases, list) or len(cases) != 2:
@@ -130,7 +149,8 @@ def project_benchmark_evidence(project, cases):
     for case in cases:
         context = semantic.project_narrative_context(
             project, case['path'], case['declaration'], case['sha256'])
-        bundles.append({'label': case['label'], 'context': context})
+        bundles.append({'label': case['label'], 'context': context,
+                        'observedReferences': benchmark_observed_references(context)})
     comparison = semantic.compare_project_statements(project, cases, [b['context'] for b in bundles])
     return {'schema': 1, 'cases': bundles,
             'statementEquivalence': 'definitionally_equal' if comparison['statementDefEq'] else 'not_definitionally_equal',
