@@ -129,6 +129,28 @@ def benchmark_observed_references(context):
             'meaning': 'observed references only; not logical necessity or argument identity'}
 
 
+def benchmark_local_observations(context):
+    """Preserve occurrence-local indices and source ranges without claiming alignment."""
+    observations = []
+    for item in context.get('evidence', []):
+        eid = item.get('id', '')
+        if eid.startswith('term:'):
+            observations.append({'evidenceId': eid, 'kind': 'term',
+                'scopePartial': bool(item.get('scopePartial') or item.get('truncated')),
+                'locals': [local for local in item.get('scope', [])
+                           if local.get('usedInTerm') or local.get('usedInType')],
+                'localization': 'unavailable'})
+        elif eid.startswith('source:'):
+            observations.append({'evidenceId': eid, 'kind': 'source',
+                'locals': item.get('referencedLocals', []),
+                'sourceRange': item.get('sourceRange'),
+                'sourceMappingStatus': item.get('sourceMappingStatus'),
+                'opaque': bool(item.get('opaque')),
+                'localization': 'observation-only' if item.get('sourceRange') and not item.get('opaque') else 'unavailable'})
+    return {'observations': observations, 'identityScope': 'evidence-occurrence',
+            'stepAlignment': 'not_established'}
+
+
 def project_benchmark_evidence(project, cases):
     """Collect two to four independent evidence bundles without a narrative provider."""
     if not isinstance(cases, list) or not 2 <= len(cases) <= 4:
@@ -150,7 +172,8 @@ def project_benchmark_evidence(project, cases):
         context = semantic.project_narrative_context(
             project, case['path'], case['declaration'], case['sha256'])
         bundles.append({'label': case['label'], 'context': context,
-                        'observedReferences': benchmark_observed_references(context)})
+                        'observedReferences': benchmark_observed_references(context),
+                        'localObservations': benchmark_local_observations(context)})
     comparisons = []
     for i in range(len(cases)):
         for j in range(i + 1, len(cases)):
