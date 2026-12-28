@@ -130,9 +130,9 @@ def benchmark_observed_references(context):
 
 
 def project_benchmark_evidence(project, cases):
-    """Collect two independent evidence bundles without a narrative provider."""
-    if not isinstance(cases, list) or len(cases) != 2:
-        raise ValueError('Provide exactly two benchmark cases.')
+    """Collect two to four independent evidence bundles without a narrative provider."""
+    if not isinstance(cases, list) or not 2 <= len(cases) <= 4:
+        raise ValueError('Provide two to four benchmark cases.')
     labels = set()
     for case in cases:
         if not isinstance(case, dict) or set(case) != {'label', 'path', 'declaration', 'sha256'}:
@@ -143,18 +143,24 @@ def project_benchmark_evidence(project, cases):
         labels.add(label)
         if any(not isinstance(case[k], str) or not case[k] for k in ('path', 'declaration', 'sha256')):
             raise ValueError('Benchmark source selectors must be nonempty strings.')
-    if (cases[0]['path'], cases[0]['declaration']) == (cases[1]['path'], cases[1]['declaration']):
-        raise ValueError('Select two distinct proof declarations.')
+    if len({case['declaration'] for case in cases}) != len(cases):
+        raise ValueError('Select distinct qualified proof declarations.')
     bundles = []
     for case in cases:
         context = semantic.project_narrative_context(
             project, case['path'], case['declaration'], case['sha256'])
         bundles.append({'label': case['label'], 'context': context,
                         'observedReferences': benchmark_observed_references(context)})
-    comparison = semantic.compare_project_statements(project, cases, [b['context'] for b in bundles])
+    comparisons = []
+    for i in range(len(cases)):
+        for j in range(i + 1, len(cases)):
+            comparison = semantic.compare_project_statements(project, [cases[i], cases[j]],
+                [bundles[i]['context'], bundles[j]['context']])
+            comparisons.append({'labels': [cases[i]['label'], cases[j]['label']], **comparison})
     return {'schema': 1, 'cases': bundles,
-            'statementEquivalence': 'definitionally_equal' if comparison['statementDefEq'] else 'not_definitionally_equal',
-            'statementComparison': comparison,
+            'statementEquivalence': 'definitionally_equal' if all(c['statementDefEq'] for c in comparisons) else 'not_definitionally_equal',
+            'statementComparison': comparisons[0] if len(cases) == 2 else None,
+            'statementComparisons': comparisons,
             'argumentRecovery': 'not_performed',
             'referenceScope': 'case-local'}
 
