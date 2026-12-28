@@ -858,6 +858,32 @@ def project_narrative_context(project, relative_path, declaration, expected_sha2
     }
     return _bound_narrative_context(context)
 
+def compare_project_statements(project, cases, contexts):
+    """Compare selected theorem types in a single imported Lean environment."""
+    modules = []
+    for case, context in zip(cases, contexts):
+        _, _, candidates = _read_project_declaration(
+            project, case['path'], case['declaration'], case['sha256'])
+        module = context.get('source', {}).get('module')
+        if module not in candidates or not LEAN_MODULE.fullmatch(module):
+            raise ValueError("Missing validated module for benchmark statement comparison.")
+        if module not in modules:
+            modules.append(module)
+    if cases[0]['declaration'] == cases[1]['declaration']:
+        raise ValueError("Benchmark declarations must have distinct qualified names.")
+    source = "import Lean\n" + "".join("import " + m + "\n" for m in modules)
+    source += "\n" + _proof_adapter() + "\n#duet_compare_statements " + " ".join(
+        c['declaration'] for c in cases) + "\n"
+    result = _run_lean(source, project, timeout_seconds=180)
+    for case in cases:
+        _read_project_declaration(project, case['path'], case['declaration'], case['sha256'])
+    if (result.get('schema') != 1 or result.get('left') != cases[0]['declaration']
+            or result.get('right') != cases[1]['declaration']
+            or not isinstance(result.get('statementDefEq'), bool)):
+        raise ValueError("Lean returned an unexpected statement comparison result.")
+    return result
+
+
 def _project_supports_meta_definitions(project):
     """Whether the project's Lean parser supports `meta` declaration modifiers.
 
