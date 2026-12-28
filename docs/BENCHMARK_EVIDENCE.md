@@ -65,3 +65,31 @@ general lowering law. Candidate blocks record co-occurrence of exact global
 references in non-opaque observations. Even a unique candidate cannot
 establish local attribution. Script ablation, logical necessity, assertion
 normalization and human review require separate evidence.
+
+## Native occurrences v2 · identifier observations
+
+Benchmark tracing uses `#duet_trace +` to collect original identifier syntax
+from Lean TermInfo with a constant at the head of the elaborated expression.
+The ordinary trace command keeps its original output. Locals, synthetic
+syntax, goal assignments and delaborator entries cannot create identifier
+observations. This channel includes type references in the header and
+excludes references to the selected declaration itself. It covers neither
+all notation nor all constants inserted during elaboration.
+
+Each distinct UTF-8 range produces one identifier record. Preserve all
+observed heads for that range and count repeated observations. The spelling
+comes from the hashed source, so open namespaces and dot notation need no
+textual guessing. The first 2,048 observations are retained before grouping.
+Truncation and unmapped observations are reported separately. A false
+identifierPartial flag only concerns the recorded channel's transport limits.
+
+The optional identifierEvidence index in proof-ports-v1 matches exact
+constant heads to reachable events. It retains all candidates, even when
+several occurrences have the same head. An identifier's byte span locates
+its spelling only. It never narrows a shared tactic block, assigns a
+premise or upgrades an event's alignment. V1 inputs retain their old output.
+
+For repeatability the benchmark replaces its temporary file stem only inside
+hygienic local display names. The proof term, binder IDs, original source,
+tactic syntax and referenced constant names remain untouched. Compare
+repeated runs at the same revision and with the same project and toolchain.

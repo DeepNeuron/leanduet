@@ -448,7 +448,8 @@ def _remap_project_trace_ranges(trace_result, source, header_end, inserted_bytes
                 "start": _source_position(original, start),
                 "end": _source_position(original, end),
             }
-    for tactic in trace_result.get("tactics", []):
+    spans = []
+    for tactic in trace_result.get("tactics", []) + trace_result.get("identifierRefs", []):
         status = "mapped_to_original_source"
         for range_key in ("sourceRange", "opaqueRange"):
             source_range = tactic.get(range_key)
@@ -462,9 +463,23 @@ def _remap_project_trace_ranges(trace_result, source, header_end, inserted_bytes
                 continue
             source_range["startByte"] = start
             source_range["endByte"] = end
-            source_range["start"] = _source_position(original, start)
-            source_range["end"] = _source_position(original, end)
+            spans.append(source_range)
         tactic["sourceMappingStatus"] = status
+
+    # Walk the original text once, even with thousands of identifier ranges.
+    cursor, line, column = 0, 1, 0
+    positions = {}
+    offsets = {s[k] for s in spans for k in ("startByte", "endByte")}
+    for offset in sorted(offsets):
+        segment = original[cursor:offset].decode("utf-8", errors="strict")
+        breaks = segment.count("\n")
+        line += breaks
+        column = len(segment.rsplit("\n", 1)[1]) if breaks else column + len(segment)
+        positions[offset] = {"line": line, "column": column}
+        cursor = offset
+    for span in spans:
+        span["start"] = positions[span["startByte"]]
+        span["end"] = positions[span["endByte"]]
     trace_result["sourceEncoding"] = "UTF-8"
     trace_result["rangeConvention"] = "half-open UTF-8 byte offsets; 1-based lines; 0-based Unicode-scalar columns"
     return trace_result
@@ -494,9 +509,25 @@ def _run_project_source(project, parent, source, marker, timeout_seconds=300, ma
     if len(encoded[0].encode("utf-8")) > max_output_bytes:
         raise ValueError("Project source trace exceeds the current inspection limit.")
     try:
-        return json.loads(encoded[0])
+        trace = json.loads(encoded[0])
     except json.JSONDecodeError as exc:
         raise ValueError("Lean returned malformed project source trace data.") from exc
+    if 'identifierRefs' in trace:
+        _stable_trace_names(trace, path.stem)
+    return trace
+
+
+def _stable_trace_names(trace, stem):
+    """Strip only this run's temporary module component in hygienic display names."""
+    for tactic in trace['tactics']:
+        locals_ = list(tactic.get('referencedLocals', []))
+        for field in ('goalsBefore', 'goalsAfter'):
+            for goal in tactic.get(field, []):
+                locals_.extend(goal.get('localContext', []))
+        for local in locals_:
+            name = local.get('name', '')
+            if '._@.' in name:
+                local['name'] = name.replace(stem + '._hyg.', '.leanduet-trace._hyg.')
 
 
 def _trace_command_start(source, declaration_start):
@@ -543,7 +574,7 @@ def trace_project_declaration(project, relative_path, declaration, expected_sha2
     header_end = len(source[:header_end_char].encode("utf-8"))
     adapter = _trace_adapter(meta_helpers=_project_supports_meta_definitions(project))
     adapter_block = "\nimport Lean\n" + adapter + "\n"
-    wrapper = "#duet_trace "
+    wrapper = "#duet_trace + " if _built_module is not None else "#duet_trace "
     wrapper_start_char = _trace_command_start(source, match[0])
     wrapper_start = len(source[:wrapper_start_char].encode("utf-8"))
     adapter_bytes = len(adapter_block.encode("utf-8"))
@@ -914,6 +945,31 @@ def _benchmark_occurrences(projection):
     return nodes, bindings
 
 
+def _identifier_evidence(trace, raw, lo, hi, declaration):
+    """One record per original token. Preserve conflicts and wrapper counts."""
+    grouped = {}
+    omitted = 0
+    for observation in trace.get('identifierRefs', []):
+        ref = observation['reference']
+        if ref == declaration:
+            continue  # TermInfo may include the theorem's own header.
+        span = observation.get('sourceRange')
+        if not span or not lo <= span['startByte'] < span['endByte'] <= hi:
+            omitted += 1
+            continue
+        key = span['startByte'], span['endByte']
+        token = grouped.setdefault(key, {'sourceRange': span, 'heads': set(), 'observations': 0})
+        token['heads'].add(ref)
+        token['observations'] += 1
+    result = []
+    for i, ((a, b), token) in enumerate(sorted(grouped.items())):
+        result.append({'id': f'identifier:{i}', 'kind': 'original-identifier',
+                       'heads': sorted(token['heads']), 'observations': token['observations'],
+                       'sourceRange': token['sourceRange'], 'spelling': raw[a:b].decode('utf-8'),
+                       'granularity': 'identifier', 'alignment': 'unknown'})
+    return result, omitted
+
+
 def _benchmark_context(case, imported, trace, raw):
     """Keep the native complement and the complete, separate InfoTree channel."""
     name = case['declaration']
@@ -946,9 +1002,12 @@ def _benchmark_context(case, imported, trace, raw):
                          'sourceMappingStatus': 'mapped_to_original_source' if span else 'unavailable',
                          'blockId': block, 'granularity': 'block' if block else 'unavailable',
                          'alignment': 'unknown'})
+    tokens, omitted = _identifier_evidence(trace, raw, lo, hi, name)
+    evidence.extend(tokens)
+    token_partial = bool(omitted or trace.get('identifierRefsTruncated', True))
     axioms = imported['axioms']
     opaque = sum(n['opaque'] for n in nodes)
-    partial = bool(not nodes or opaque or 'sorryAx' in axioms or not blocks or
+    partial = bool(token_partial or not nodes or opaque or 'sorryAx' in axioms or not blocks or
                    any(t.get('opaque') or not t.get('sourceRange') or not t.get('contextAvailable')
                        or (t.get('assignedProofTermCount') and not t.get('assignedProofTermsClosed'))
                        for t in evidence if t['id'].startswith('source:')))
@@ -961,6 +1020,8 @@ def _benchmark_context(case, imported, trace, raw):
         'coverage': {'partial': partial, 'proofTermNodesIncluded': len(nodes),
                      'projectionFailure': projection.get('unavailable'), 'opaqueTerms': opaque,
                      'sourceObservationsIncluded': len(trace['tactics']), 'sourceBlocks': len(blocks),
+                     'identifierTokens': len(tokens), 'identifierUnmapped': omitted,
+                     'identifierRefsTruncated': trace.get('identifierRefsTruncated', True),
                      'assertionAlignment': 'unresolved'},
         'sourceTraceStatus': trace['traceStatus'],
     }
@@ -1056,6 +1117,7 @@ def _trace_adapter(*, meta_helpers=False):
             ("private partial def countTacticNodes", "private meta partial def countTacticNodes"),
             ("private def traceTacticJson", "private meta def traceTacticJson"),
             ("private def referencesFromAssignedGoals", "private meta def referencesFromAssignedGoals"),
+            ("private partial def collectIdentifierRefs", "private meta partial def collectIdentifierRefs"),
             ("private partial def collectTacticTrace", "private meta partial def collectTacticTrace")
         )
         for marker, replacement in replacements:

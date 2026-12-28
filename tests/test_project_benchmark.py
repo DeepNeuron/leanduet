@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 import server
-from scripts.proof_dependencies import project
+from scripts.proof_dependencies import identifier_index, project
 
 
 class ProjectBenchmarkTests(unittest.TestCase):
@@ -56,13 +56,57 @@ class ProjectBenchmarkTests(unittest.TestCase):
             obs = server.benchmark_local_observations(context)
             self.assertTrue(obs['observations'][0]['scopePartial'])
 
+    def test_unsorted_overlapping_identifier_spans(self):
+        text = 'π\nα γ\nλ'
+        raw = text.encode()
+        # Adapter inserted at byte 0, command wrapper just before α.
+        trace = {'identifierRefs': [{'sourceRange': {'startByte': a+7, 'endByte': b+7}}
+                                     for a,b in [(9,11), (3,5), (6,8)]],
+                 'tactics': [{'sourceRange': {'startByte': 10, 'endByte': 18}}]}
+        server.semantic._remap_project_trace_ranges(trace, text, 0, 2, 3, 5)
+        for row in trace['tactics'] + trace['identifierRefs']:
+            span = row['sourceRange']
+            for key in ('start', 'end'):
+                self.assertEqual(span[key], server.semantic._source_position(raw, span[key+'Byte']))
+
+    def test_identifier_conflicts_and_range_checks(self):
+        raw = 'π α'.encode()
+        span = {'startByte': 3, 'endByte': 5}
+        obs = {'reference': 'A', 'sourceRange': span}
+        tokens, omitted = server.semantic._identifier_evidence(
+            {'identifierRefs': [obs, obs, dict(obs, reference='B'),
+                                dict(obs, reference='Self'), dict(obs, sourceRange=None)]},
+            raw, 0, len(raw), 'Self')
+        self.assertEqual(omitted, 1)
+        self.assertEqual(len(tokens), 1)
+        token = tokens[0]
+        self.assertEqual((token['heads'], token['spelling'], token['observations']), (['A','B'], 'α', 3))
+        ev = {'declaration': {'source': raw.decode(), 'sourceRange': {'startByte': 0, 'endByte': 5}},
+              token['id']: token}
+        events = {'e1': {'reference': 'A'}, 'e2': {'reference': 'A'}}
+        entry = identifier_index(ev, events)[token['id']]
+        self.assertEqual(entry['candidateEvents'], ['e1', 'e2'])
+        self.assertEqual(entry['alignment'], 'unknown')
+        token['sourceRange'] = dict(span, startByte=4)
+        with self.assertRaises(ValueError):
+            identifier_index(ev, events)
+
+    def test_only_temporary_hygiene_component_is_normalized(self):
+        name = 'x._@.Pilot..leanduet-trace-abc._hyg.12'
+        rows = [{'name': name}, {'name': 'h'}, {'name': 'x._@.Other._hyg.12'}]
+        trace = {'tactics': [{'referencedLocals': rows, 'syntax': name}]}
+        server.semantic._stable_trace_names(trace, '.leanduet-trace-abc')
+        self.assertEqual(rows, [{'name': name.replace('-abc', '')}, {'name': 'h'},
+                                {'name': 'x._@.Other._hyg.12'}])
+        self.assertEqual(trace['tactics'][0]['syntax'], name)
+
     @unittest.skipUnless(shutil.which('lake'), 'requires the Lean toolchain')
     def test_real_batch(self):
         src = """namespace Pilot
 theorem a (p q : Prop) (f : p → q) (h : p) : q ∧ q := by
   have h := f h
-  exact ⟨h, h⟩
-theorem b (p q : Prop) (f : p → q) (h : p) : q ∧ q := ⟨f h, f h⟩
+  exact And.intro h h
+theorem b (p q : Prop) (f : p → q) (h : p) : q ∧ q := ⟨id (f h), id (f h)⟩
 theorem c (p : Prop) : (p → p) ∧ (p → p) := ⟨fun h => h, fun h => h⟩
 theorem d (p : Prop) : p → p := fun h => h
 end Pilot
@@ -104,7 +148,21 @@ end Pilot
         self.assertEqual(len({p['evidence'] for p in ports}), 2)
         self.assertIn(old['id'], events[graph['root']]['freeProofInputs'])
         self.assertNotIn(old['id'], events[graph['root']]['directOffered'])
+        token, = [t for t in graph['identifierEvidence'].values() if t['spelling'] == 'And.intro']
+        self.assertEqual(token['candidateEvents'], [graph['root']])
+        self.assertEqual(token['alignment'], 'unknown')
+        self.assertFalse(any('f' in t['heads'] for t in graph['identifierEvidence'].values()))
+        clipped = deepcopy(ctx)
+        clipped['coverage']['identifierRefsTruncated'] = True
+        self.assertTrue(project(clipped)['identifierPartial'])
+        clipped['coverage']['identifierTokens'] += 1
+        with self.assertRaises(ValueError):
+            project(clipped)
         repeated = project(b['context'])
+        ids = [t for t in repeated['identifierEvidence'].values() if t['spelling'] == 'id']
+        self.assertEqual(len(ids), 2)
+        self.assertEqual([len(t['candidateEvents']) for t in ids], [2, 2])
+        self.assertNotEqual(ids[0]['sourceRange'], ids[1]['sourceRange'])
         self.assertEqual(len({p['producer'] for e in repeated['events']
                               if e['id'] == repeated['root'] for p in e['inputs']}), 2)
         shuffled = deepcopy(ctx)
