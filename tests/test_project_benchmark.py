@@ -48,3 +48,25 @@ class ProjectBenchmarkTests(unittest.TestCase):
         self.assertEqual(result['term'], {'Nat.add_comm': ['term:root']})
         self.assertEqual(result['source'], {'Nat.add_assoc': ['source:1'], 'Nat.add_comm': ['source:0']})
         self.assertTrue(result['partial'])
+
+    @patch('server.semantic.compare_project_statements', return_value={'statementDefEq': True})
+    @patch('server.semantic.project_narrative_context', return_value={'evidence': []})
+    def test_four_cases_compare_all_pairs(self, extract, compare):
+        cases = self.cases + [dict(self.cases[0], label='C', declaration='c'),
+                              dict(self.cases[0], label='D', declaration='d')]
+        result = server.project_benchmark_evidence('project', cases)
+        self.assertEqual(extract.call_count, 4)
+        self.assertEqual(compare.call_count, 6)
+        self.assertEqual([x['labels'] for x in result['statementComparisons']],
+                         [['A','B'], ['A','C'], ['A','D'], ['B','C'], ['B','D'], ['C','D']])
+        self.assertIsNone(result['statementComparison'])
+
+    def test_local_observations_do_not_merge_indices(self):
+        result = server.benchmark_local_observations({'evidence': [
+            {'id': 'term:0', 'scope': [{'contextIndex': 0, 'name': 'h', 'usedInTerm': True}]},
+            {'id': 'term:1', 'scope': [{'contextIndex': 0, 'name': 'k', 'usedInType': True}]},
+            {'id': 'source:0', 'sourceRange': {'startByte': 1, 'endByte': 2}, 'opaque': True},
+        ]})
+        self.assertEqual(result['stepAlignment'], 'not_established')
+        self.assertEqual([x['locals'][0]['name'] for x in result['observations'][:2]], ['h','k'])
+        self.assertEqual(result['observations'][2]['localization'], 'unavailable')
