@@ -10,8 +10,9 @@ class ProjectBenchmarkTests(unittest.TestCase):
             dict(label='B', path='Example.lean', declaration='b', sha256='a' * 64),
         ]
 
+    @patch('server.semantic.compare_project_statements', return_value={'statementDefEq': True})
     @patch('server.semantic.project_narrative_context')
-    def test_separate_evidence(self, extract):
+    def test_separate_evidence(self, extract, compare):
         extract.side_effect = [
             {'evidence': [{'id': 'declaration'}], 'coverage': {'partial': True}},
             {'evidence': [{'id': 'declaration'}], 'coverage': {'partial': False}},
@@ -21,7 +22,8 @@ class ProjectBenchmarkTests(unittest.TestCase):
         self.assertTrue(result['cases'][0]['context']['coverage']['partial'])
         self.assertFalse(result['cases'][1]['context']['coverage']['partial'])
         self.assertEqual(result['referenceScope'], 'case-local')
-        self.assertEqual(result['statementEquivalence'], 'not_checked')
+        self.assertEqual(result['statementEquivalence'], 'definitionally_equal')
+        compare.assert_called_once()
         self.assertEqual(result['argumentRecovery'], 'not_performed')
         self.assertEqual(extract.call_count, 2)
 
