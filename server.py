@@ -131,8 +131,10 @@ def project_benchmark_evidence(project, cases):
         context = semantic.project_narrative_context(
             project, case['path'], case['declaration'], case['sha256'])
         bundles.append({'label': case['label'], 'context': context})
+    comparison = semantic.compare_project_statements(project, cases, [b['context'] for b in bundles])
     return {'schema': 1, 'cases': bundles,
-            'statementEquivalence': 'not_checked',
+            'statementEquivalence': 'definitionally_equal' if comparison['statementDefEq'] else 'not_definitionally_equal',
+            'statementComparison': comparison,
             'argumentRecovery': 'not_performed',
             'referenceScope': 'case-local'}
 
