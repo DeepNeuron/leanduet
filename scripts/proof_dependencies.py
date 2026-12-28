@@ -1,4 +1,4 @@
-"""Read-only projection of native-occurrences-v1. No claim of a mathematical quotient."""
+"""Read-only projection of native-occurrences-v1/v2. No claim of a mathematical quotient."""
 import argparse
 import json
 from pathlib import Path
@@ -9,6 +9,35 @@ def keyed(rows):
     if len(index) != len(rows):
         raise ValueError('Duplicate identity')
     return index
+
+
+def identifier_index(evidence, events):
+    """Index observed tokens, never infer a proof event from a single hit."""
+    by_head = {}
+    for event_id, event in events.items():
+        if event['reference']:
+            by_head.setdefault(event['reference'], []).append(event_id)
+    decl = evidence['declaration']
+    offset = decl['sourceRange']['startByte']
+    raw = decl['source'].encode('utf-8')
+    if offset + len(raw) != decl['sourceRange']['endByte']:
+        raise ValueError('Wrong declaration byte length')
+    tokens = {}
+    seen = set()
+    for key, token in evidence.items():
+        if not key.startswith('identifier:'):
+            continue
+        span = token['sourceRange']
+        a, b = span['startByte'] - offset, span['endByte'] - offset
+        if (not 0 <= a < b <= len(raw) or (a, b) in seen
+                or raw[a:b].decode('utf-8') != token['spelling']):
+            raise ValueError('Invalid or duplicate identifier range')
+        seen.add((a, b))
+        heads = token['heads']
+        matches = [k for head in heads for k in by_head.get(head, [])]
+        tokens[key] = {'sourceRange': span, 'spelling': token['spelling'], 'heads': heads,
+                       'candidateEvents': matches, 'alignment': 'unknown'}
+    return tokens
 
 
 def project(context):
@@ -140,7 +169,15 @@ def project(context):
     unused = [b['id'] for b in bindings.values() if b['definition'] and
               not any(w['via'] == b['id'] and terms[k]['kind'] == 'hypothesis'
                       for k, w in rewrites.items())]
-    return {'status': 'projected', 'profile': 'proof-ports-v1', 'root': result, 'body': root,
+    extra = {}
+    if 'identifierTokens' in context['coverage']:
+        tokens = identifier_index(evidence, events)
+        if len(tokens) != context['coverage']['identifierTokens']:
+            raise ValueError('Missing identifier evidence')
+        extra = {'identifierEvidence': tokens,
+                 'identifierPartial': bool(context['coverage']['identifierRefsTruncated']
+                                           or context['coverage']['identifierUnmapped'])}
+    return {**extra, 'status': 'projected', 'profile': 'proof-ports-v1', 'root': result, 'body': root,
             'interface': interface, 'events': list(events.values()), 'blocks': blocks,
             'witnesses': rewrites, 'definitionsWithoutReachableProofPort': unused, 'assertionGraph': 'unresolved',
             'assumptions': [{'id': b, 'slot': bindings[b]['slot'], 'display': bindings[b]['name'],
