@@ -1,3 +1,4 @@
+from copy import deepcopy
 import hashlib
 from pathlib import Path
 import shutil
@@ -5,6 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 import server
+from scripts.proof_dependencies import project
 
 
 class ProjectBenchmarkTests(unittest.TestCase):
@@ -94,6 +96,32 @@ end Pilot
         siblings = [x for x in c['context']['bindings'] if x['name'] == 'h']
         self.assertEqual(len({x['slot'] for x in siblings}), 1)
         self.assertEqual(len({x['id'] for x in siblings}), 2)
+        graph = project(ctx)
+        events = {e['id']: e for e in graph['events']}
+        ports = events[graph['root']]['inputs']
+        self.assertEqual([p['index'] for p in ports], [2, 3])
+        self.assertEqual([p['producer'] for p in ports], [new['definition']]*2)
+        self.assertEqual(len({p['evidence'] for p in ports}), 2)
+        self.assertIn(old['id'], events[graph['root']]['freeProofInputs'])
+        self.assertNotIn(old['id'], events[graph['root']]['directOffered'])
+        repeated = project(b['context'])
+        self.assertEqual(len({p['producer'] for e in repeated['events']
+                              if e['id'] == repeated['root'] for p in e['inputs']}), 2)
+        shuffled = deepcopy(ctx)
+        shuffled['evidence'].reverse()
+        self.assertEqual(project(shuffled)['events'], graph['events'])
+        for key in ('scopeIds', 'inputs'):
+            bad = deepcopy(ctx)
+            node = next(n for n in bad['evidence'] if n['id'] == new['definition'])
+            if key == 'scopeIds':
+                node[key].append(new['id'])
+            else:
+                node[key][0]['producer'] = node['id']
+            with self.assertRaises(ValueError):
+                project(bad)
+        partial = deepcopy(ctx)
+        partial['evidence'][1]['omittedProofArguments'] = 1
+        self.assertEqual(project(partial)['status'], 'unresolved')
         for bundle in result['cases']:
             context = bundle['context']
             self.assertIsNone(context['coverage']['projectionFailure'])
