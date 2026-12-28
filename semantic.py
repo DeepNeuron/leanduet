@@ -524,7 +524,7 @@ def _trace_command_start(source, declaration_start):
     return doc_comment[0] if doc_comment else start
 
 
-def trace_project_declaration(project, relative_path, declaration, expected_sha256, *, include_proof_tree=False):
+def trace_project_declaration(project, relative_path, declaration, expected_sha256, *, include_proof_tree=False, _built_module=None):
     """Re-elaborate one declaration in its original file context and map InfoTree ranges.
 
     Unlike imported proof-term extraction, this path runs a temporary copy of the
@@ -555,7 +555,10 @@ def trace_project_declaration(project, relative_path, declaration, expected_sha2
     failures = []
     for module in modules:
         try:
-            _build_project_module(project, module)
+            if _built_module is None:
+                _build_project_module(project, module)
+            elif module != _built_module:
+                continue
         except ValueError as exc:
             failures.append(str(exc))
             message = str(exc).lower()
@@ -574,6 +577,11 @@ def trace_project_declaration(project, relative_path, declaration, expected_sha2
         result = _remap_project_trace_ranges(
             result, source, header_end, adapter_bytes, wrapper_start, wrapper_bytes
         )
+        if _built_module is not None:
+            # Keep raw observations, including opaque wrappers and repeated ranges.
+            result["source"] = {"path": relative_path, "sha256": expected_sha256.lower(), "module": module}
+            result["traceStatus"] = "source_reelaborated"
+            return result
         result["tactics"] = _coalesce_trace_observations(result.get("tactics", []))
         result["tacticObservationCount"] = len(result["tactics"])
         result["declaration"] = declaration
@@ -858,30 +866,150 @@ def project_narrative_context(project, relative_path, declaration, expected_sha2
     }
     return _bound_narrative_context(context)
 
-def compare_project_statements(project, cases, contexts):
-    """Compare selected theorem types in a single imported Lean environment."""
-    modules = []
-    for case, context in zip(cases, contexts):
-        _, _, candidates = _read_project_declaration(
-            project, case['path'], case['declaration'], case['sha256'])
-        module = context.get('source', {}).get('module')
-        if module not in candidates or not LEAN_MODULE.fullmatch(module):
-            raise ValueError("Missing validated module for benchmark statement comparison.")
-        if module not in modules:
+def _benchmark_occurrences(projection):
+    """Resolve native local slots only inside their owning binder stack."""
+    nodes, bindings = [], []
+    if 'unavailable' in projection:
+        return nodes, bindings
+
+    def visit(node, scope, definition=None):
+        path, kind, j = node['path'], node['kind'], node['judgment']
+        eid = 'term:' + path
+        edges = node['edges']
+        ports = [{'role': edge['role'], 'index': edge.get('index'),
+                  'producer': 'term:' + edge['node']['path']} for edge in edges]
+        by_role = {(port['role'], port['index']): port['producer'] for port in ports}
+        slot = node['binderSlot']
+        binder = j['binder']
+        if binder is not None:
+            if slot is None or slot in scope:
+                raise ValueError('Invalid binder extension in recursive projection.')
+            if kind == 'let':
+                definition = by_role.get(('value', None))
+            binder = {**binder, 'id': 'bind:' + path, 'slot': slot, 'owner': eid,
+                      'definition': definition, 'kind': 'definition' if definition or kind == 'let' else 'parameter'}
+            bindings.append(binder)
+        nodes.append({
+            'id': eid, 'kind': kind, 'path': path, 'inputs': ports,
+            'type': j['display'], 'claim': j['claim'], 'reference': j['globalHead'],
+            'localHead': scope[j['localHead']] if j['localHead'] is not None else None,
+            'scopeIds': list(scope.values()), 'introduces': binder['id'] if binder else None,
+            'termUses': [scope[i] for i in j['termSlots']],
+            'typeUses': [scope[i] for i in j['typeSlots']],
+            'proofLet': j['proofLet'], 'opaque': kind == 'opaque',
+            'sourceRange': None, 'granularity': 'unavailable',
+            'reason': 'No checked term-to-source alignment',
+        })
+        for edge in edges:
+            child_scope = scope
+            value = None
+            if edge['role'] == 'body':
+                child_scope = {**scope, slot: binder['id']}
+            # Lean validated the letFun encoding using propositionLetParts?.
+            if j['proofLet'] and edge['role'] == 'argument' and edge['index'] == 3:
+                value = by_role[('argument', 2)]
+            visit(edge['node'], child_scope, value)
+
+    visit(projection['root'], {})
+    return nodes, bindings
+
+
+def _benchmark_context(case, imported, trace, raw):
+    """Keep the native complement and the complete, separate InfoTree channel."""
+    name = case['declaration']
+    decl = trace['declarationRange']
+    records = _project_declaration_records(raw.decode())
+    starts = [len(raw.decode()[:i].encode()) for i, n in records if n == name]
+    if not decl or len(starts) != 1:
+        raise ValueError('Missing or ambiguous benchmark declaration range.')
+    lo, hi = decl['startByte'], decl['endByte']
+    if not 0 <= lo < hi <= len(raw) or hi <= starts[0] or raw[starts[0]:lo].strip():
+        raise ValueError('Wrong command range for selected declaration.')
+    evidence = [{'id': 'declaration', 'kind': 'selected-source', 'sourceRange': decl,
+                 'source': raw[lo:hi].decode()}]
+    projection = imported['projection']
+    nodes, bindings = _benchmark_occurrences(projection)
+    evidence.extend(nodes)
+    blocks = {}
+    for i, tactic in enumerate(trace['tactics']):
+        span = tactic.get('sourceRange')
+        if span:
+            a, b = span['startByte'], span['endByte']
+            if not lo <= a < b <= hi:
+                span = None
+            else:
+                raw[a:b].decode('utf-8', 'strict')
+        block = None
+        if span:
+            block = blocks.setdefault((a, b), f'block:{len(blocks)}')
+        evidence.append({**tactic, 'id': f'source:{i}', 'sourceRange': span,
+                         'sourceMappingStatus': 'mapped_to_original_source' if span else 'unavailable',
+                         'blockId': block, 'granularity': 'block' if block else 'unavailable',
+                         'alignment': 'unknown'})
+    axioms = imported['axioms']
+    opaque = sum(n['opaque'] for n in nodes)
+    partial = bool(not nodes or opaque or 'sorryAx' in axioms or not blocks or
+                   any(t.get('opaque') or not t.get('sourceRange') or not t.get('contextAvailable')
+                       or (t.get('assignedProofTermCount') and not t.get('assignedProofTermsClosed'))
+                       for t in evidence if t['id'].startswith('source:')))
+    return {
+        'schema': 2, 'declaration': name, 'source': {**trace['source'], 'range': decl},
+        'proofStatus': ('contains_sorryAx' if 'sorryAx' in axioms else
+                        'lean_checked_with_axioms' if axioms else 'lean_checked_no_axioms'),
+        'axioms': axioms, 'universes': imported['universes'], 'statement': imported['statement'],
+        'term': projection.get('term'), 'bindings': bindings, 'evidence': evidence,
+        'coverage': {'partial': partial, 'proofTermNodesIncluded': len(nodes),
+                     'projectionFailure': projection.get('unavailable'), 'opaqueTerms': opaque,
+                     'sourceObservationsIncluded': len(trace['tactics']), 'sourceBlocks': len(blocks),
+                     'assertionAlignment': 'unresolved'},
+        'sourceTraceStatus': trace['traceStatus'],
+    }
+
+
+def project_benchmark_contexts(project, cases):
+    """Build once per module, audit and compare in one imported environment."""
+    def read(c):
+        return _read_project_declaration(project, c['path'], c['declaration'], c['sha256'])
+
+    selected = [read(c) for c in cases]
+    modules, built = [], set()
+    for _, _, candidates in selected:
+        for module in candidates:
+            if module not in built:
+                try:
+                    _build_project_module(project, module)
+                except ValueError as err:
+                    if module != candidates[-1] and re.search('unknown (module|target)', str(err), re.I):
+                        continue
+                    raise
+                built.add(module)
             modules.append(module)
-    if cases[0]['declaration'] == cases[1]['declaration']:
-        raise ValueError("Benchmark declarations must have distinct qualified names.")
-    source = "import Lean\n" + "".join("import " + m + "\n" for m in modules)
-    source += "\n" + _proof_adapter() + "\n#duet_compare_statements " + " ".join(
-        c['declaration'] for c in cases) + "\n"
-    result = _run_lean(source, project, timeout_seconds=180)
-    for case in cases:
-        _read_project_declaration(project, case['path'], case['declaration'], case['sha256'])
-    if (result.get('schema') != 1 or result.get('left') != cases[0]['declaration']
-            or result.get('right') != cases[1]['declaration']
-            or not isinstance(result.get('statementDefEq'), bool)):
-        raise ValueError("Lean returned an unexpected statement comparison result.")
-    return result
+            break
+    source = 'import Lean\n' + ''.join('import ' + m + '\n' for m in sorted(built))
+    source += '\n' + _proof_adapter() + '\nset_option maxHeartbeats 8000000 in\n#duet_benchmark '
+    source += ', '.join(c['declaration'] for c in cases) + '\n'
+    native = _run_lean(source, project, timeout_seconds=180, max_output_bytes=16 * 1024**2,
+                       allow_sorry_output=True)
+    if native.get('schema') != 1 or len(native.get('cases', [])) != len(cases):
+        raise ValueError('Missing native benchmark results.')
+    pairs = [(a, b) for i, a in enumerate(cases) for b in cases[i+1:]]
+    if len(native.get('pairs', [])) != len(pairs):
+        raise ValueError('Missing statement comparisons.')
+    for (a, b), pair in zip(pairs, native['pairs']):
+        if (pair.get('left') != a['declaration'] or pair.get('right') != b['declaration']
+                or not isinstance(pair.get('statementDefEq'), bool)):
+            raise ValueError('Unexpected statement comparison.')
+        pair['labels'] = [a['label'], b['label']]
+    contexts = []
+    for c, module, imported in zip(cases, modules, native['cases']):
+        if imported.get('module') != module or imported.get('declaration') != c['declaration']:
+            raise ValueError('Imported theorem does not belong to the selected module.')
+        trace = trace_project_declaration(project, c['path'], c['declaration'], c['sha256'],
+                                          _built_module=module)
+        contexts.append(_benchmark_context(c, imported, trace, read(c)[1]))
+    for c in cases:
+        read(c)
+    return contexts, native['pairs']
 
 
 def _project_supports_meta_definitions(project):

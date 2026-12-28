@@ -136,7 +136,9 @@ def benchmark_local_observations(context):
         eid = item.get('id', '')
         if eid.startswith('term:'):
             observations.append({'evidenceId': eid, 'kind': 'term',
-                'scopePartial': bool(item.get('scopePartial') or item.get('truncated')),
+                'scopePartial': bool(item.get('scopePartial') or item.get('truncated') or
+                                     item.get('opaque') or item.get('omittedProofArguments')),
+                'termUses': item.get('termUses', []), 'typeUses': item.get('typeUses', []),
                 'locals': [local for local in item.get('scope', [])
                            if local.get('usedInTerm') or local.get('usedInType')],
                 'localization': 'unavailable'})
@@ -147,7 +149,7 @@ def benchmark_local_observations(context):
                 'sourceMappingStatus': item.get('sourceMappingStatus'),
                 'opaque': bool(item.get('opaque')),
                 'localization': 'observation-only' if item.get('sourceRange') and not item.get('opaque') else 'unavailable'})
-    return {'observations': observations, 'identityScope': 'evidence-occurrence',
+    return {'observations': observations, 'identityScope': 'term binder path within case; source locals observation-only',
             'stepAlignment': 'not_established'}
 
 
@@ -167,20 +169,12 @@ def project_benchmark_evidence(project, cases):
             raise ValueError('Benchmark source selectors must be nonempty strings.')
     if len({case['declaration'] for case in cases}) != len(cases):
         raise ValueError('Select distinct qualified proof declarations.')
-    bundles = []
-    for case in cases:
-        context = semantic.project_narrative_context(
-            project, case['path'], case['declaration'], case['sha256'])
-        bundles.append({'label': case['label'], 'context': context,
-                        'observedReferences': benchmark_observed_references(context),
-                        'localObservations': benchmark_local_observations(context)})
-    comparisons = []
-    for i in range(len(cases)):
-        for j in range(i + 1, len(cases)):
-            comparison = semantic.compare_project_statements(project, [cases[i], cases[j]],
-                [bundles[i]['context'], bundles[j]['context']])
-            comparisons.append({'labels': [cases[i]['label'], cases[j]['label']], **comparison})
-    return {'schema': 1, 'cases': bundles,
+    contexts, comparisons = semantic.project_benchmark_contexts(project, cases)
+    bundles = [{'label': case['label'], 'context': context,
+                'observedReferences': benchmark_observed_references(context),
+                'localObservations': benchmark_local_observations(context)}
+               for case, context in zip(cases, contexts)]
+    return {'schema': 2, 'cases': bundles,
             'statementEquivalence': 'definitionally_equal' if all(c['statementDefEq'] for c in comparisons) else 'not_definitionally_equal',
             'statementComparison': comparisons[0] if len(cases) == 2 else None,
             'statementComparisons': comparisons,
