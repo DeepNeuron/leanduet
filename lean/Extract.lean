@@ -1915,4 +1915,22 @@ elab "#duet_draft_discourse " payload:str : command => do
     let result ← checkDraftContext bindings.toList data name.toName
     logInfo m!"LEANDUET_JSON:{result.compress}"
 
+/-- Compare theorem statements, not proof values (which are proof irrelevant).
+    Match universe parameters positionally; a negative result is not a
+    decision of logical inequivalence. -/
+elab "#duet_compare_statements " a:ident b:ident : command => do
+  liftTermElabM do
+    let .thmInfo x ← getConstInfo a.getId | throwError "Expected a theorem"
+    let .thmInfo y ← getConstInfo b.getId | throwError "Expected a theorem"
+    let same ← if x.levelParams.length != y.levelParams.length then pure false
+      else do
+        let rhs := y.type.instantiateLevelParams y.levelParams (x.levelParams.map Level.param)
+        isDefEq x.type rhs
+    let result := Json.mkObj [
+      ("schema", toJson (1 : Nat)),
+      ("left", toJson a.getId.toString),
+      ("right", toJson b.getId.toString),
+      ("statementDefEq", toJson same)]
+    logInfo m!"LEANDUET_JSON:{result.compress}"
+
 end LeanDuetExtract
