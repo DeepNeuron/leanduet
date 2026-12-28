@@ -38,3 +38,13 @@ class ProjectBenchmarkTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 server.project_benchmark_evidence('project', cases)
         extract.assert_not_called()
+
+    def test_observed_references_keep_evidence_roles(self):
+        result = server.benchmark_observed_references({'coverage': {'partial': True}, 'evidence': [
+            {'id': 'term:root', 'reference': 'Nat.add_comm'},
+            {'id': 'source:0', 'referencedDeclarations': ['Nat.add_comm', 'Nat.add_comm']},
+            {'id': 'source:1', 'referencedDeclarations': ['Nat.add_assoc']},
+        ]})
+        self.assertEqual(result['term'], {'Nat.add_comm': ['term:root']})
+        self.assertEqual(result['source'], {'Nat.add_assoc': ['source:1'], 'Nat.add_comm': ['source:0']})
+        self.assertTrue(result['partial'])
