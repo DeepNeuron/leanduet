@@ -1918,14 +1918,16 @@ elab "#duet_draft_discourse " payload:str : command => do
 /-- Compare theorem statements, not proof values (which are proof irrelevant).
     Match universe parameters positionally; a negative result is not a
     decision of logical inequivalence. -/
+def compareTheoremStatements (a b : Name) : MetaM Bool := do
+  let .thmInfo x ← getConstInfo a | throwError "Expected a theorem"
+  let .thmInfo y ← getConstInfo b | throwError "Expected a theorem"
+  if x.levelParams.length != y.levelParams.length then return false
+  let rhs := y.type.instantiateLevelParams y.levelParams (x.levelParams.map Level.param)
+  isDefEq x.type rhs
+
 elab "#duet_compare_statements " a:ident b:ident : command => do
   liftTermElabM do
-    let .thmInfo x ← getConstInfo a.getId | throwError "Expected a theorem"
-    let .thmInfo y ← getConstInfo b.getId | throwError "Expected a theorem"
-    let same ← if x.levelParams.length != y.levelParams.length then pure false
-      else do
-        let rhs := y.type.instantiateLevelParams y.levelParams (x.levelParams.map Level.param)
-        isDefEq x.type rhs
+    let same ← compareTheoremStatements a.getId b.getId
     let result := Json.mkObj [
       ("schema", toJson (1 : Nat)),
       ("left", toJson a.getId.toString),
